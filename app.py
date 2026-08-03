@@ -3,12 +3,56 @@ import os
 import requests
 import pandas as pd
 import json
+import re
 from pathlib import Path
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
 
 load_dotenv()
 api_key = os.getenv("FMP_API_KEY") or st.secrets.get("FMP_API_KEY")
+
+st.markdown("""
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=IBM+Plex+Sans:wght@400;500&family=IBM+Plex+Mono:wght@400;500&display=swap');
+
+html, body, [class*="css"] {
+    font-family: 'IBM Plex Sans', sans-serif;
+}
+
+h1, h2, h3 {
+    font-family: 'Space Grotesk', sans-serif !important;
+    letter-spacing: -0.02em;
+    border-bottom: 1px solid #2A3542;
+    padding-bottom: 0.4rem;
+}
+
+.stButton > button {
+    font-family: 'Space Grotesk', sans-serif;
+    background-color: transparent;
+    color: #C9A15C;
+    border: 1px solid #C9A15C;
+    border-radius: 2px;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+    font-size: 0.85rem;
+    padding: 0.5rem 1.5rem;
+}
+
+.stButton > button:hover {
+    background-color: #C9A15C;
+    color: #0F1720;
+}
+
+[data-testid="stTextInput"] input {
+    font-family: 'IBM Plex Mono', monospace;
+    border: 1px solid #2A3542;
+}
+
+[data-testid="stDataFrame"] {
+    font-family: 'IBM Plex Mono', monospace;
+}
+</style>
+""", unsafe_allow_html=True)
 
 CACHE_DIR = Path("cache")
 CACHE_DIR.mkdir(exist_ok=True)
@@ -39,15 +83,57 @@ def get_quarterly_data(symbol):
     return get_cached_or_fetch(f"{symbol}_income_quarterly", url)
 
 
-def format_trend(values):
-    return ", ".join(f"{v * 100:.2f}%" for v in values if v is not None)
+def parse_percent(val):
+    if val is None or val == "N/A" or val == "":
+        return None
+    first_part = str(val).split(",")[0].strip()
+    match = re.search(r"-?\d+\.?\d*", first_part)
+    return float(match.group()) if match else None
+
+
+def hex_gradient(ratio):
+    rust = (0xC1, 0x55, 0x3C)
+    green = (0x3F, 0xA7, 0x72)
+    r = int(rust[0] + (green[0] - rust[0]) * ratio)
+    g = int(rust[1] + (green[1] - rust[1]) * ratio)
+    b = int(rust[2] + (green[2] - rust[2]) * ratio)
+    return f"#{r:02X}{g:02X}{b:02X}"
+
+
+INVERTED_COLS = {"SG&A % of Revenue Trend", "Share Count Change (YoY)"}
+UNCOLORED_COLS = {"Ticker", "Peer Avg Net Margin"}
+
+
+def build_style_df(display_df):
+    style_df = pd.DataFrame("", index=display_df.index, columns=display_df.columns)
+    for col in display_df.columns:
+        if col in UNCOLORED_COLS:
+            continue
+        values = display_df[col].apply(parse_percent)
+        valid = values.dropna()
+        if len(valid) < 2:
+            continue
+        vmin, vmax = valid.min(), valid.max()
+        if vmin == vmax:
+            continue
+        for idx in display_df.index:
+            v = values[idx]
+            if v is None:
+                continue
+            ratio = (v - vmin) / (vmax - vmin)
+            if col in INVERTED_COLS:
+                ratio = 1 - ratio
+            style_df.at[idx, col] = f"color: {hex_gradient(ratio)}"
+    return style_df
 
 
 def get_income_statement_metrics(symbol, peer_map):
     result = {}
+    trends = {}
     try:
         annual = get_annual_data(symbol)
         quarterly = get_quarterly_data(symbol)
+        years = [item["date"][:4] for item in annual]
 
         revenues = [item["revenue"] for item in annual]
         gross_profits = [item["grossProfit"] for item in annual]
@@ -69,12 +155,15 @@ def get_income_statement_metrics(symbol, peer_map):
         if len(rev_q) >= 5:
             result["MRQ YoY Revenue Growth"] = f"{(rev_q[0] / rev_q[4] - 1) * 100:.2f}%"
 
-        result["Gross Margin Trend"] = format_trend([g / r for g, r in zip(gross_profits, revenues)])
-        result["Operating Margin Trend"] = format_trend([o / r for o, r in zip(operating_incomes, revenues)])
-        result["EBITDA Margin Trend"] = format_trend([e / r for e, r in zip(ebitdas, revenues)])
-        result["SG&A % of Revenue Trend"] = format_trend([s / r for s, r in zip(sga, revenues)])
-        result["R&D % of Revenue Trend"] = format_trend([rd / r for rd, r in zip(rnd, revenues)])
-        result["Net Income Margin Trend"] = format_trend([n / r for n, r in zip(net_incomes, revenues)])
+        def to_chrono(values):
+            return list(reversed(values))
+
+        trends["Gross Margin"] = {"years": to_chrono(years), "values": to_chrono([g / r * 100 for g, r in zip(gross_profits, revenues)])}
+        trends["Operating Margin"] = {"years": to_chrono(years), "values": to_chrono([o / r * 100 for o, r in zip(operating_incomes, revenues)])}
+        trends["EBITDA Margin"] = {"years": to_chrono(years), "values": to_chrono([e / r * 100 for e, r in zip(ebitdas, revenues)])}
+        trends["SG&A % of Revenue"] = {"years": to_chrono(years), "values": to_chrono([s / r * 100 for s, r in zip(sga, revenues)])}
+        trends["R&D % of Revenue"] = {"years": to_chrono(years), "values": to_chrono([rd / r * 100 for rd, r in zip(rnd, revenues)])}
+        trends["Net Income Margin"] = {"years": to_chrono(years), "values": to_chrono([n / r * 100 for n, r in zip(net_incomes, revenues)])}
 
         peer_margins = []
         for peer in peer_map.get(symbol, []):
@@ -102,27 +191,52 @@ def get_income_statement_metrics(symbol, peer_map):
     except Exception as e:
         result["Error"] = str(e)
 
-    return result
+    return result, trends
 
 
-st.title("Nigel's Stock Screener")
-st.subheader("Income Statement Analysis")
+with st.sidebar:
+    st.header("Screener Controls")
+    tickers_input = st.text_input("Enter 5 tickers separated by commas", "AAPL,MSFT,GOOGL,JPM,XOM")
+    tickers = [t.strip().upper() for t in tickers_input.split(",") if t.strip()]
 
-tickers_input = st.text_input("Enter 5 tickers separated by commas", "AAPL,MSFT,GOOGL,JPM,XOM")
-tickers = [t.strip().upper() for t in tickers_input.split(",") if t.strip()]
+    peer_map = {}
+    with st.expander("Set peer tickers (optional, used for Peer Avg Net Margin)"):
+        for ticker in tickers:
+            peers_input = st.text_input(f"Peers for {ticker}", key=f"peers_{ticker}")
+            peer_map[ticker] = [p.strip().upper() for p in peers_input.split(",") if p.strip()]
 
-peer_map = {}
-with st.expander("Set peer tickers (optional, used for Peer Avg Net Margin)"):
-    for ticker in tickers:
-        peers_input = st.text_input(f"Peers for {ticker}", key=f"peers_{ticker}")
-        peer_map[ticker] = [p.strip().upper() for p in peers_input.split(",") if p.strip()]
+    run_clicked = st.button("Run Screener")
 
-if st.button("Run Screener"):
+if run_clicked:
     with st.spinner("Pulling data..."):
         rows = []
+        all_trends = {}
         for symbol in tickers:
             row = {"Ticker": symbol}
-            row.update(get_income_statement_metrics(symbol, peer_map))
+            metrics, trends = get_income_statement_metrics(symbol, peer_map)
+            row.update(metrics)
             rows.append(row)
+            all_trends[symbol] = trends
         df = pd.DataFrame(rows)
-        st.dataframe(df, use_container_width=True)
+        df.index = range(1, len(df) + 1)
+
+    st.subheader("Income Statement")
+    with st.container(border=True):
+        with st.expander("Metrics", expanded=True):
+            style_df = build_style_df(df)
+            styled = df.style.apply(lambda col: style_df[col.name], axis=0)
+            st.dataframe(styled, use_container_width=True)
+
+        with st.expander("5-Year Trend", expanded=True):
+            metric_names = list(all_trends[tickers[0]].keys())
+            tabs = st.tabs(metric_names)
+            for tab, metric_name in zip(tabs, metric_names):
+                with tab:
+                    combined = pd.DataFrame()
+                    for symbol in tickers:
+                        trend = all_trends[symbol].get(metric_name)
+                        if trend:
+                            series = pd.Series(trend["values"], index=trend["years"], name=symbol)
+                            combined = pd.concat([combined, series], axis=1)
+                    st.caption(f"{metric_name} (%)")
+                    st.line_chart(combined)
