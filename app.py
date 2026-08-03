@@ -100,11 +100,6 @@ h1, h2, h3 {
 [data-testid="stDataFrame"] {
     font-family: 'JetBrains Mono', monospace;
 }
-}
-
-[data-testid="stDataFrame"] {
-    font-family: 'IBM Plex Mono', monospace;
-}
 
 [data-testid="stDataFrame"] div[class*="dataframe"] {
     overflow-x: auto !important;
@@ -122,6 +117,10 @@ h1, h2, h3 {
     background-color: #C9A15C;
     border-radius: 6px;
     border: 2px solid #1B2530;
+}
+
+[data-testid="InputInstructions"] {
+    display: none;
 }
 </style>
 """, unsafe_allow_html=True)
