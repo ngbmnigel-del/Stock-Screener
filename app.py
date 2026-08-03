@@ -4,6 +4,7 @@ import requests
 import pandas as pd
 import json
 import re
+import time
 from pathlib import Path
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
@@ -137,13 +138,15 @@ def get_cached_or_fetch(cache_key, url):
         if age < timedelta(hours=CACHE_MAX_AGE_HOURS):
             with open(cache_file, "r") as f:
                 return json.load(f)
+    time.sleep(0.3)  # small pause to avoid tripping FMP's burst rate limit
     response = requests.get(url)
     data = response.json()
+    if isinstance(data, dict) and ("Error Message" in data or "error" in data):
+        raise ValueError(f"FMP API error: {data}")
     with open(cache_file, "w") as f:
         json.dump(data, f)
     increment_quota(1)  # only counts real network calls, not cache hits
     return data
-
 
 def get_annual_data(symbol):
     url = f"https://financialmodelingprep.com/stable/income-statement?symbol={symbol}&period=annual&limit=5&apikey={api_key}"
