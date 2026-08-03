@@ -8,31 +8,78 @@ from pathlib import Path
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
 
+# --- QUOTA TRACKING ---
+QUOTA_FILE = Path("quota.json")
+DAILY_QUOTA = 250
+
+def get_quota_used_today():
+    today = datetime.now().strftime("%Y-%m-%d")
+    if not QUOTA_FILE.exists():
+        return 0
+    with open(QUOTA_FILE, "r") as f:
+        data = json.load(f)
+    if data.get("date") != today:
+        return 0
+    return data.get("calls_used", 0)
+
+def increment_quota(n_calls=1):
+    today = datetime.now().strftime("%Y-%m-%d")
+    current = get_quota_used_today()
+    with open(QUOTA_FILE, "w") as f:
+        json.dump({"date": today, "calls_used": current + n_calls}, f)
+
+CALLS_PER_TICKER = {
+    "income_statement": 2,   # annual + quarterly
+    "business_model": 0,     # not built yet
+    "balance_sheet": 0,
+    "cash_flow": 0,
+    "ratio_analysis": 0,
+    "valuation": 0,
+    "macro_sector": 0,
+}
+
+def estimate_calls_needed(tickers, active_subtopics):
+    cost_per_ticker = sum(CALLS_PER_TICKER[s] for s in active_subtopics)
+    return cost_per_ticker * len(tickers)
+
+def check_and_gate(tickers, active_subtopics):
+    needed = estimate_calls_needed(tickers, active_subtopics)
+    remaining = DAILY_QUOTA - get_quota_used_today()
+    if needed > remaining:
+        st.error(
+            f"This run needs ~{needed} API calls, only {remaining} left today "
+            f"(FMP free tier resets daily). Reduce tickers or wait until quota resets."
+        )
+        st.stop()
+
 load_dotenv()
 api_key = os.getenv("FMP_API_KEY") or st.secrets.get("FMP_API_KEY")
 
 st.markdown("""
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=IBM+Plex+Sans:wght@400;500&family=IBM+Plex+Mono:wght@400;500&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700;800&display=swap');
 
 html, body, [class*="css"] {
-    font-family: 'IBM Plex Sans', sans-serif;
+    font-family: 'JetBrains Mono', monospace;
 }
 
 h1, h2, h3 {
-    font-family: 'Space Grotesk', sans-serif !important;
-    letter-spacing: -0.02em;
-    border-bottom: 1px solid #2A3542;
+    font-family: 'JetBrains Mono', monospace !important;
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.02em;
+    border-bottom: 2px solid #C9A15C;
     padding-bottom: 0.4rem;
 }
 
 .stButton > button {
-    font-family: 'Space Grotesk', sans-serif;
+    font-family: 'JetBrains Mono', monospace;
+    font-weight: 700;
     background-color: transparent;
     color: #C9A15C;
     border: 1px solid #C9A15C;
-    border-radius: 2px;
-    letter-spacing: 0.03em;
+    border-radius: 0;
+    letter-spacing: 0.05em;
     text-transform: uppercase;
     font-size: 0.85rem;
     padding: 0.5rem 1.5rem;
@@ -44,12 +91,36 @@ h1, h2, h3 {
 }
 
 [data-testid="stTextInput"] input {
-    font-family: 'IBM Plex Mono', monospace;
+    font-family: 'JetBrains Mono', monospace;
     border: 1px solid #2A3542;
+    border-radius: 0;
+}
+
+[data-testid="stDataFrame"] {
+    font-family: 'JetBrains Mono', monospace;
+}
 }
 
 [data-testid="stDataFrame"] {
     font-family: 'IBM Plex Mono', monospace;
+}
+
+[data-testid="stDataFrame"] div[class*="dataframe"] {
+    overflow-x: auto !important;
+}
+
+[data-testid="stDataFrame"] ::-webkit-scrollbar {
+    height: 12px !important;
+}
+
+[data-testid="stDataFrame"] ::-webkit-scrollbar-track {
+    background: #1B2530;
+}
+
+[data-testid="stDataFrame"] ::-webkit-scrollbar-thumb {
+    background-color: #C9A15C;
+    border-radius: 6px;
+    border: 2px solid #1B2530;
 }
 </style>
 """, unsafe_allow_html=True)
@@ -70,6 +141,7 @@ def get_cached_or_fetch(cache_key, url):
     data = response.json()
     with open(cache_file, "w") as f:
         json.dump(data, f)
+    increment_quota(1)  # only counts real network calls, not cache hits
     return data
 
 
@@ -118,12 +190,12 @@ def build_style_df(display_df):
             continue
         for idx in display_df.index:
             v = values[idx]
-            if v is None:
+            if pd.isna(v):
                 continue
             ratio = (v - vmin) / (vmax - vmin)
             if col in INVERTED_COLS:
                 ratio = 1 - ratio
-            style_df.at[idx, col] = f"color: {hex_gradient(ratio)}"
+            style_df.at[idx, col] = f"color: {hex_gradient(ratio)}; font-weight: 700"
     return style_df
 
 
@@ -196,7 +268,10 @@ def get_income_statement_metrics(symbol, peer_map):
 
 with st.sidebar:
     st.header("Screener Controls")
-    tickers_input = st.text_input("Enter 5 tickers separated by commas", "AAPL,MSFT,GOOGL,JPM,XOM")
+    tickers_input = st.text_input(
+    "Enter tickers separated by commas",
+    value="",
+    placeholder="AAPL,MSFT,GOOGL,JPM,XOM")
     tickers = [t.strip().upper() for t in tickers_input.split(",") if t.strip()]
 
     peer_map = {}
@@ -208,24 +283,29 @@ with st.sidebar:
     run_clicked = st.button("Run Screener")
 
 if run_clicked:
+    if not tickers:
+        st.warning("Enter at least one ticker.")
+        st.stop()
+
+    active_subtopics = ["income_statement"]
+    check_and_gate(tickers, active_subtopics)
+
     with st.spinner("Pulling data..."):
         rows = []
         all_trends = {}
         for symbol in tickers:
-            row = {"Ticker": symbol}
             metrics, trends = get_income_statement_metrics(symbol, peer_map)
-            row.update(metrics)
-            rows.append(row)
+            rows.append(metrics)
             all_trends[symbol] = trends
-        df = pd.DataFrame(rows)
-        df.index = range(1, len(df) + 1)
+        df = pd.DataFrame(rows, index=tickers)
+        df.index.name = "Ticker"
 
     st.subheader("Income Statement")
     with st.container(border=True):
         with st.expander("Metrics", expanded=True):
             style_df = build_style_df(df)
             styled = df.style.apply(lambda col: style_df[col.name], axis=0)
-            st.dataframe(styled, use_container_width=True)
+            st.dataframe(styled, use_container_width=True, height=250)
 
         with st.expander("5-Year Trend", expanded=True):
             metric_names = list(all_trends[tickers[0]].keys())
